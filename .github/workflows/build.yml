@@ -6,7 +6,7 @@ on:
 jobs:
   build:
     runs-on: ubuntu-24.04-arm
-    container: debian:trixie   # mesma base do dArkOSen
+    container: debian:trixie
     steps:
       - name: Dependencias
         run: |
@@ -21,6 +21,51 @@ jobs:
         with:
           repository: DuIslingr/CR1-U
 
+      - name: Ajuste de video para o R36S
+        shell: bash
+        run: |
+          cat > fix.py <<'PY'
+          import pathlib, re, sys
+          header = '''#pragma once
+          #include <SDL3/SDL.h>
+          #include <cstdlib>
+          static inline int cr_env(const char* n, int d) {
+              const char* v = std::getenv(n); return v ? std::atoi(v) : d;
+          }
+          static inline SDL_Window* CR_CreateWindow(const char* t, int w, int h, SDL_WindowFlags f) {
+              if (f & SDL_WINDOW_OPENGL) {
+                  bool low = cr_env("CR_565", 0) != 0;
+                  SDL_GL_SetAttribute(SDL_GL_RED_SIZE, low ? 5 : 8);
+                  SDL_GL_SetAttribute(SDL_GL_GREEN_SIZE, low ? 6 : 8);
+                  SDL_GL_SetAttribute(SDL_GL_BLUE_SIZE, low ? 5 : 8);
+                  SDL_GL_SetAttribute(SDL_GL_ALPHA_SIZE, 0);
+                  SDL_GL_SetAttribute(SDL_GL_DEPTH_SIZE, cr_env("CR_DEPTH", 24));
+                  SDL_GL_SetAttribute(SDL_GL_STENCIL_SIZE, cr_env("CR_STENCIL", 8));
+                  SDL_GL_SetAttribute(SDL_GL_MULTISAMPLEBUFFERS, 0);
+                  SDL_GL_SetAttribute(SDL_GL_MULTISAMPLESAMPLES, 0);
+                  SDL_GL_SetAttribute(SDL_GL_FRAMEBUFFER_SRGB_CAPABLE, 0);
+              }
+              return SDL_CreateWindow(t, w, h, f);
+          }
+          '''
+          total, attrs = 0, []
+          for p in pathlib.Path('engine').rglob('*'):
+              if p.suffix not in ('.cpp', '.cc') or 'third_party' in p.parts:
+                  continue
+              s = p.read_text(errors='surrogateescape')
+              attrs += [f'{p}: {l.strip()}' for l in s.splitlines() if 'SDL_GL_SetAttribute' in l or 'SDL_CreateWindow' in l]
+              s, n = re.subn(r'\bSDL_CreateWindow\s*\(', 'CR_CreateWindow(', s)
+              if n:
+                  (p.parent / 'cr_video_fix.h').write_text(header)
+                  p.write_text('#include "cr_video_fix.h"\n' + s, errors='surrogateescape')
+                  total += n
+          pathlib.Path('video.txt').write_text('\n'.join(attrs) + '\n')
+          print('\n'.join(attrs))
+          print('substituicoes:', total)
+          sys.exit(0 if total else 1)
+          PY
+          python3 fix.py
+
       - name: Compilar
         run: |
           cmake -S engine -B build -G Ninja -DCMAKE_BUILD_TYPE=Release \
@@ -29,16 +74,22 @@ jobs:
 
       - name: Empacotar
         run: |
-          mkdir -p out/chaosrings/android out/chaosrings/libs
-          cp build/chaosrings out/chaosrings/
-          find build -name 'libSDL3.so*' -exec cp -a {} out/chaosrings/libs/ \;
+          mkdir -p out/chaosrings/android
+          cp build/chaosrings video.txt out/chaosrings/
           cat > "out/Chaos Rings.sh" <<'EOF'
           #!/bin/bash
           GAMEDIR="$(cd "$(dirname "$0")" && pwd)/chaosrings"
           cd "$GAMEDIR" || exit 1
           chmod +x ./chaosrings
-          export LD_LIBRARY_PATH="$GAMEDIR/libs:$LD_LIBRARY_PATH"
-          ./chaosrings --renderer gl > log.txt 2>&1
+          : > log.txt
+          # profundidade stencil 565
+          for cfg in "24 8 0" "24 8 1" "16 8 0" "16 8 1" "16 0 1"; do
+            read -r D S L <<< "$cfg"
+            echo "=== tentativa: $cfg" >> log.txt
+            CR_DEPTH=$D CR_STENCIL=$S CR_565=$L ./chaosrings --renderer gl > run.txt 2>&1
+            cat run.txt >> log.txt
+            grep -q "no renderer could start" run.txt || break
+          done
           EOF
           chmod +x "out/Chaos Rings.sh" out/chaosrings/chaosrings
           tar -czf chaosrings-r36s.tar.gz -C out .
